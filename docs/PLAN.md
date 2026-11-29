@@ -74,14 +74,29 @@ transfer-categorizer/
 
 **Done when:** POST → after a moment GET shows the category.
 
+**As built (notes):**
+- `OutboxMessage` and its EF configuration live in `Transfers.Infrastructure`; use cases reach the outbox through `IOutbox` (interface in `Transfers.Application`)
+- `POST /transfers`: `db.Transfers.Add` + `outbox.Add` + a single `SaveChangesAsync`
+- RabbitMQ: `RabbitMQ.Client` 7.x, exchange `transfers` (topic), queues `transfers.categorizer` (`transfer.created`) and `transfers.audit` (`transfer.categorized`), publisher confirms, manual ack
+- Worker runs `OutboxDispatcher` (polling every 1 s, `FOR UPDATE SKIP LOCKED`) and `TransferCreatedConsumer`; `TransferCategorized` is published through the same outbox
+- Known limitations (Stage 3): failed messages are dropped (`Nack`, `requeue: false`), duplicates guarded only by a status check
+
 ## Stage 3 – Reliability and tests (week 2)
+- [ ] Unit tests for `RuleBasedCategorizer` and `Transfer.MarkCategorized` (if not finished in Stage 2)
 - [ ] Retry with backoff, dead-letter queue
+  - dead-letter exchange + queue declared in `RabbitMqTopology` (queue arguments `x-dead-letter-exchange`, `x-dead-letter-routing-key`)
+  - changing the arguments of an existing queue fails with `PRECONDITION_FAILED`: delete `transfers.categorizer` in the management UI first (or use a new queue name)
+  - after the last attempt `Nack` with `requeue: false` sends the message to the DLQ; delayed retries (e.g. a retry queue with TTL) instead of an immediate requeue loop
 - [ ] Idempotency: table of processed `MessageId`s
+  - e.g. `processed_messages` with a unique key on `MessageId`; the insert and the category update in one transaction
+  - replaces the simple `if (Status == Categorized) return;` guard from Stage 2
 - [ ] Integration tests with Testcontainers (real PostgreSQL and RabbitMQ)
 - [ ] Contract tests for event shapes
 - [ ] CI: build, tests, Docker image
 
 **SQL:** a query with `EXPLAIN` before and after adding an index.
+
+**Done when:** a message that always fails lands in the DLQ after N attempts; a duplicate `MessageId` does not change the result; integration tests are green locally and in CI.
 
 > After stage 3 you have a complete MVP. Later stages are extensions.
 
