@@ -1,0 +1,8 @@
+POST http://localhost:5088/transfers
+Content-Type: application/json
+
+{
+  "amount": 51.59,
+  "currency": "PLN",
+  "description": "coś nieznanego"
+}

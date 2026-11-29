@@ -159,9 +159,356 @@ To ważne zdanie na rozmowę rekrutacyjną: *"Outbox zamienia problem zgubionych
 | Publisher confirms | bez nich nie wiesz, czy broker faktycznie przyjął wiadomość, a wtedy oznaczenie `ProcessedAt` byłoby kłamstwem i outbox traciłby sens |
 | Ręczny ack w consumerze | potwierdzamy dopiero **po** zapisie do bazy; gdy proces padnie wcześniej, broker dostarczy wiadomość ponownie |
 
-### 4.6. Dlaczego odpowiedź (`TransferCategorized`) też idzie przez outbox
+### 4.6. Kiedy i jak działa `OutboxDispatcher` (`ExecuteAsync` vs "co 1 sekundę")
+
+To miejsce łatwo pomylić, bo w kodzie są **dwie różne rzeczy**, które łatwo wrzucić do jednego worka: *uruchomienie* `ExecuteAsync` i *powtarzanie pracy co sekundę*.
+
+#### Najważniejsze zdanie
+
+> **`ExecuteAsync` jest uruchamiane tylko RAZ, przy starcie Workera. Co sekundę powtarza się nie `ExecuteAsync`, tylko pętla `while` WEWNĄTRZ niego.**
+
+Metoda `ExecuteAsync` nie kończy się, dopóki Worker nie zostanie zamknięty. Można o niej myśleć jak o pracowniku, który rano przychodzi do biura (jedno wejście) i potem cały dzień co sekundę zagląda do szuflady (wiele sprawdzeń), aż wieczorem go zwolnią do domu (Ctrl+C).
+
+#### Kto uruchamia `ExecuteAsync`
+
+W `Program.cs` Workera są dwie linie, które to powodują:
+
+```csharp
+builder.Services.AddHostedService<OutboxDispatcher>();   // (1) "zarejestruj mnie jako usługę w tle"
+...
+await builder.Build().RunAsync();                        // (2) "uruchom hosta"
+```
+
+Co się dzieje po `dotnet run --project src/Transfers.Worker`:
+
+1. `RunAsync()` startuje **hosta** (obiekt z `Host.CreateApplicationBuilder`).
+2. Host bierze wszystkie zarejestrowane `IHostedService` (u nas `OutboxDispatcher`, później też `TransferCreatedConsumer`) i dla każdego woła `StartAsync`.
+3. `BackgroundService.StartAsync` (kod z biblioteki .NET, nie nasz) woła **nasze `ExecuteAsync` jeden raz** i nie czeka, aż się skończy, tylko idzie dalej.
+4. Od tej chwili `ExecuteAsync` "żyje własnym życiem" w tle, a Worker działa.
+5. Gdy naciskasz **Ctrl+C**, host ustawia `CancellationToken` (`ct`) w stan "anulowano". To właśnie `ct` przerywa pętlę (patrz niżej) i `ExecuteAsync` się kończy.
+
+Nikt nie woła `ExecuteAsync` ponownie co sekundę. Gdyby tak było, mielibyśmy tysiące nakładających się pętli.
+
+#### Co jest uruchamiane co 1 sekundę
+
+Dopiero w środku `ExecuteAsync` jest pętla:
+
+```csharp
+protected override async Task ExecuteAsync(CancellationToken ct)
+{
+    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));   // zegar, który "tyka" co 1 s
+    while (await timer.WaitForNextTickAsync(ct))                    // czekaj na następne tyknięcie
+    {
+        await DispatchBatchAsync(ct);                               // PRACA: jedno sprawdzenie outboxa
+    }
+}
+```
+
+- `PeriodicTimer` to zegar: tyka co 1 sekundę.
+- `await timer.WaitForNextTickAsync(ct)` **usypia** pętlę aż do następnego tyknięcia. W tym czasie wątek nie jest zablokowany ani nie obciąża procesora, bo to `await`, a nie `Thread.Sleep`.
+- Po tyknięciu wykonuje się ciało pętli, czyli `DispatchBatchAsync`: **jedno** sprawdzenie outboxa.
+- Potem pętla wraca na początek i znów czeka na tyknięcie.
+- Gdy `ct` zostanie anulowany (Ctrl+C), `WaitForNextTickAsync` kończy czekanie (rzuca `OperationCanceledException` albo zwraca `false`), pętla się kończy, a razem z nią `ExecuteAsync`.
+
+Gdyby jedno sprawdzenie trwało dłużej niż sekundę (np. wolny broker), `PeriodicTimer` **nie nakłada** zaległych tyknięć jedno na drugie: pętla wykona kolejną iterację dopiero po zakończeniu poprzedniej. Nie ma więc ryzyka, że dwie iteracje dispatchera w jednej instancji pracują równolegle.
+
+#### Co robi jedno sprawdzenie (`DispatchBatchAsync`)
+
+```
+tick ─► nowy scope DI ─► otwórz transakcję ─► SELECT ... WHERE "ProcessedAt" IS NULL
+                                                        │
+                      ┌─────────────────────────────────┴──────────────┐
+                      │ brak wierszy                                    │ są wiersze (max 50)
+                      ▼                                                 ▼
+              return (nic do roboty)                  dla każdego wiersza:
+                                                        1. publisher.PublishAsync(...)  → do RabbitMQ
+                                                        2. m.ProcessedAt = teraz
+                                                      SaveChangesAsync + Commit
+```
+
+Krok po kroku:
+
+1. **Nowy scope DI.** `BackgroundService` jest singletonem, a `TransfersDbContext` jest *scoped*. Dlatego **w każdym tyknięciu** tworzymy świeży scope (`scopeFactory.CreateScope()`), bierzemy z niego `DbContext`, a po iteracji wszystko jest zwalniane. Każda iteracja ma więc czysty `DbContext`.
+2. **Transakcja.** Potrzebna, bo `FOR UPDATE SKIP LOCKED` blokuje wybrane wiersze, dopóki transakcja trwa.
+3. **Zapytanie o niewysłane wiersze.** To jest właśnie "czytanie co 1 s z `outbox_messages` tam, gdzie `ProcessedAt` jest `NULL`":
+   ```sql
+   SELECT * FROM outbox_messages
+   WHERE "ProcessedAt" IS NULL      -- tylko te, które jeszcze NIE zostały wysłane
+   ORDER BY "OccurredAt"            -- od najstarszych
+   LIMIT 50
+   FOR UPDATE SKIP LOCKED;
+   ```
+   Kolumna `ProcessedAt` działa jak **flaga "wysłano"**: `NULL` = czeka w szufladzie, data = już wysłane.
+4. **Brak wierszy** (najczęstszy przypadek, gdy nikt nic nie wysyła): metoda od razu kończy się, transakcja jest wycofywana bez żadnych zmian, a następne sprawdzenie nastąpi za sekundę. Takie "puste" zapytanie jest tanie, bo **indeks częściowy** `ix_outbox_pending` zawiera wyłącznie niewysłane wiersze, więc jest praktycznie pusty.
+5. **Są wiersze:** dla każdego `PublishAsync` do RabbitMQ (z potwierdzeniem od brokera), a potem w pamięci `ProcessedAt = DateTimeOffset.UtcNow`.
+6. **`SaveChangesAsync` + `Commit`:** dopiero teraz w bazie pojawiają się daty w `ProcessedAt`. Na następnym tyknięciu te wiersze nie spełniają już warunku `IS NULL`, więc **nie zostaną wysłane ponownie**. Na tym polega cały mechanizm "nie wysyłaj dwa razy".
+
+#### Przykładowa oś czasu
+
+| Czas | Co się dzieje |
+|---|---|
+| 12:00:00.0 | Uruchamiasz Workera. Host woła `ExecuteAsync` **(jedyny raz)**. Powstaje timer. |
+| 12:00:01 | Tyk 1: zapytanie → 0 wierszy → nic do roboty. |
+| 12:00:02 | Tyk 2: zapytanie → 0 wierszy. |
+| 12:00:02.4 | **Klient robi `POST /transfers`.** API zapisuje przelew i wiersz outboxa (`ProcessedAt = NULL`). **Worker o tym nie wie**, bo nikt go nie powiadamia. |
+| 12:00:03 | Tyk 3: zapytanie → **1 wiersz**. Publikacja do RabbitMQ, `ProcessedAt = 12:00:03`, commit. |
+| 12:00:04 | Tyk 4: zapytanie → 0 wierszy (tamten ma już datę). |
+| ... | ... |
+| 12:30:00 | Ctrl+C → `ct` anulowany → pętla się kończy → `ExecuteAsync` się kończy → Worker się zamyka. |
+
+Wniosek: **opóźnienie między `POST` a wysyłką do brokera to maksymalnie ok. 1 sekunda**, bo tyle czeka dispatcher między sprawdzeniami.
+
+#### To jest "polling", a nie "nasłuchiwanie"
+
+Dispatcher **nie jest powiadamiany** przez API. Co sekundę **sam pyta** bazę: "czy masz coś dla mnie?". Takie podejście nazywa się *polling* (odpytywanie).
+
+| | Polling (u nas) | Powiadamianie (np. PostgreSQL `LISTEN/NOTIFY`) |
+|---|---|---|
+| Prostota | bardzo prosta, wystarczy pętla | bardziej skomplikowane |
+| Opóźnienie | do 1 s | prawie zero |
+| Koszt | tanie zapytanie co sekundę | brak pustych zapytań |
+| Odporność | działa też po restarcie (wiersze czekają w tabeli) | trzeba i tak mieć polling "na wszelki wypadek" |
+
+Na etapie MVP polling jest dobrym wyborem: prosty i niezawodny. Częstotliwość (1 s) to tylko parametr w `new PeriodicTimer(...)`, który możesz zmienić.
+
+#### Dlaczego `try/catch` jest wewnątrz pętli
+
+```csharp
+while (await timer.WaitForNextTickAsync(ct))
+{
+    try { await DispatchBatchAsync(ct); }
+    catch (Exception ex) { logger.LogError(ex, "Outbox dispatch failed, retrying on next tick"); }
+}
+```
+
+Gdyby wyjątek (np. RabbitMQ chwilowo niedostępny) wyleciał poza pętlę, **`ExecuteAsync` by się zakończył** i dispatcher przestałby działać na zawsze (w zależności od ustawień hosta mógłby też wyłączyć cały Worker). Z `try/catch` w środku iteracji błąd jest tylko logowany, a transakcja wycofana (wiersze nadal mają `ProcessedAt = NULL`). **Następny tick spróbuje jeszcze raz.** Tak właśnie niedostępny broker nie powoduje utraty wiadomości.
+
+#### Gdzie dokładnie może powstać duplikat (powiązanie z 4.4)
+
+Kolejność w jednej iteracji: **(a) publikacja do brokera**, **(b) `ProcessedAt` + commit w bazie**. Jeśli Worker padnie dokładnie **pomiędzy (a) i (b)**, broker wiadomość ma, ale baza nie wie, że została wysłana. Po restarcie wiersz nadal ma `ProcessedAt = NULL`, więc wyśle się **drugi raz**. To jest ten duplikat (*at-least-once*), który w Stage 3 obsłuży idempotencja.
+
+#### Jak to zobaczyć na własne oczy
+
+1. Uruchom Workera. Nic się nie wypisuje, bo nie ma nic do wysłania (to normalne).
+2. W `psql` wstrzymaj się z `POST`, wykonaj `SELECT "Id","Type","ProcessedAt" FROM outbox_messages;` i zapamiętaj stan.
+3. Zrób `POST /transfers` i **od razu** powtarzaj zapytanie z punktu 2. Zobaczysz wiersz z `ProcessedAt = NULL`, a po sekundzie-dwóch z datą.
+4. Opcjonalnie dodaj w `DispatchBatchAsync` po pobraniu paczki log, np. `logger.LogInformation("Dispatching {Count} outbox messages", batch.Count);` (tylko gdy `batch.Count > 0`, żeby nie spamować co sekundę). Zobaczysz w konsoli Workera moment, w którym wiadomość została odebrana z outboxa.
+5. Żeby zobaczyć **zaleganie wiadomości**: zatrzymaj Workera (Ctrl+C), zrób 3 razy `POST`, a w `psql` zobaczysz 3 wiersze z `ProcessedAt = NULL`. Uruchom Workera i po sekundzie wszystkie dostaną datę. To pokazuje sedno outboxa: nic nie ginie, gdy ktoś jest chwilowo wyłączony.
+
+#### Mini-ściągawka
+
+| Pytanie | Odpowiedź |
+|---|---|
+| Ile razy wywoływane jest `ExecuteAsync`? | **Raz**, przy starcie Workera |
+| Co się powtarza co 1 s? | Ciało pętli `while`, czyli `DispatchBatchAsync` |
+| Kto steruje częstotliwością? | `PeriodicTimer(TimeSpan.FromSeconds(1))` |
+| Skąd dispatcher wie, że jest coś do wysłania? | **Nie wie**, tylko co sekundę pyta bazę o wiersze z `ProcessedAt IS NULL` |
+| Co oznacza `ProcessedAt = NULL`? | Wiadomość czeka na wysłanie |
+| Co sprawia, że wiadomość nie jest wysłana drugi raz? | Ustawienie `ProcessedAt` i commit po udanej publikacji |
+| Co zatrzymuje pętlę? | Anulowanie `CancellationToken` (Ctrl+C / zamknięcie hosta) |
+| Dlaczego nowy scope w każdym tyknięciu? | Bo `DbContext` jest scoped, a `BackgroundService` singletonem |
+
+---
+
+### 4.7. Dlaczego odpowiedź (`TransferCategorized`) też idzie przez outbox
 
 Consumer w jednej transakcji: zmienia status przelewu **i** dodaje wiersz outboxa `transfer.categorized`. Ten sam problem dual write wystąpiłby, gdyby consumer zapisywał status, a potem publikował wprost. Dzięki temu masz **jeden spójny wzorzec** w całym systemie i nie dublujesz kodu wysyłki.
+
+### 4.8. Kto właściwie "czyta" z RabbitMQ i gdzie jest jaka konfiguracja
+
+#### 4.8.1. RabbitMQ niczego nie czyta
+
+To najczęstsze nieporozumienie. **RabbitMQ jest bierny w sensie logiki biznesowej:** przyjmuje wiadomości, trzyma je w kolejkach i rozdaje. Sam nie "czyta", nie kategoryzuje ani nie wie, co wiadomość znaczy. Pomyśl o nim jak o skrytce pocztowej: skrytka nie czyta listów, tylko je przechowuje, aż ktoś po nie przyjdzie.
+
+Dwie strony tej samej skrytki:
+
+| Strona | Kto | Co robi |
+|---|---|---|
+| **Wrzucanie** | `OutboxDispatcher` przez `RabbitMqPublisher` | `BasicPublishAsync(...)`: wrzuca wiadomość do exchange'a `transfers`, a ten kieruje ją do kolejki |
+| **Odbieranie** | `TransferCreatedConsumer` (krok 8, jeszcze niezrobiony) | `BasicConsumeAsync(...)`: mówi brokerowi "chcę dostawać wiadomości z kolejki `transfers.categorizer`" |
+
+#### 4.8.2. Dwa różne mechanizmy: dispatcher PYTA, consumer jest ZASILANY
+
+Mamy w systemie dwa różne sposoby, w jaki ktoś dowiaduje się o nowych danych. Łatwo je pomylić:
+
+| | `OutboxDispatcher` ← baza | `TransferCreatedConsumer` ← RabbitMQ |
+|---|---|---|
+| Model | **pull / polling**: sam pyta co 1 s | **push**: broker sam dostarcza |
+| Kto inicjuje dostawę | dispatcher (zapytanie SQL) | broker (wysyła do subskrybenta) |
+| Czy trzeba pętli z timerem | tak, `PeriodicTimer` | **nie**, wystarczy jednorazowa subskrypcja |
+| Kiedy działa | co tyknięcie zegara | od razu, gdy w kolejce pojawi się wiadomość |
+
+Jak działa subskrypcja (push) w consumerze:
+
+1. Przy starcie Workera `ExecuteAsync` consumera otwiera kanał do RabbitMQ i woła **jednorazowo** `BasicConsumeAsync(kolejka, autoAck: false, consumer)`.
+2. To jest rejestracja: "od teraz wysyłaj mi wiadomości z tej kolejki". Połączenie TCP **zostaje otwarte**.
+3. Gdy w kolejce jest wiadomość, **broker wypycha ją przez to otwarte połączenie**, a biblioteka `RabbitMQ.Client` wywołuje nasz handler `consumer.ReceivedAsync`.
+4. Handler przetwarza wiadomość i woła `BasicAckAsync`, co znaczy "załatwione, usuń".
+5. Do czasu odebrania `Ack` broker traktuje wiadomość jako "w trakcie przetwarzania" i nie wysyła jej nikomu innemu.
+
+Czyli odpowiedź na Twoje pytanie: **tak, wiadomości są czytane z kolejki, ale robi to nasz consumer (w Workerze), a nie sam RabbitMQ.** Broker tylko przechowuje i dostarcza.
+
+#### 4.8.3. Cykl życia jednej wiadomości w kolejce (to widzisz w UI na `localhost:15672`)
+
+| Stan w UI (zakładka Queues) | Znaczenie |
+|---|---|
+| **Ready** | wiadomość leży w kolejce, nikt jej jeszcze nie odebrał |
+| **Unacked** | wiadomość wysłana do consumera, ten jeszcze nie potwierdził (przetwarza) |
+| (znika) | consumer zrobił `Ack`: wiadomość usunięta z kolejki |
+| wraca do **Ready** | consumer rozłączył się bez `Ack` albo zrobił `Nack` z `requeue: true` |
+
+`BasicQosAsync(prefetchCount: 10)` ogranicza, ile wiadomości naraz może być w stanie **Unacked** u jednego consumera. Bez tego broker wysłałby mu całą kolejkę naraz.
+
+**Co dzieje się teraz, zanim napiszesz consumera (krok 8):** nikt nie jest zasubskrybowany do `transfers.categorizer`, więc wiadomości `transfer.created` po prostu **leżą w stanie Ready** i się kumulują. To normalne i właśnie dlatego w kroku 6 "Sprawdź" pisało "jedna wiadomość czeka w kolejce". Po uruchomieniu consumera od razu je odbierze.
+
+Podobnie kolejka `transfers.audit` (na `transfer.categorized`) **nie ma żadnego consumera celowo**: służy tylko do podejrzenia wiadomości w UI.
+
+#### 4.8.4. Droga jednej wiadomości: od `POST` do kategorii
+
+```
+ (1) klient ── POST /transfers ──────────────────────────► Transfers.Api
+ (2) Api: jedna transakcja ─► PostgreSQL: transfers (Pending) + outbox_messages (Type=transfer.created, ProcessedAt=NULL)
+ (3) Worker/OutboxDispatcher ── co 1 s SELECT ... WHERE ProcessedAt IS NULL ──► PostgreSQL   [PULL]
+ (4) Worker/OutboxDispatcher ── BasicPublishAsync(exchange "transfers", routingKey "transfer.created") ──► RabbitMQ
+ (5) RabbitMQ: exchange "transfers" + binding "transfer.created" ──► kolejka "transfers.categorizer"   [leży jako Ready]
+ (6) RabbitMQ ── PUSH przez otwarte połączenie ──► Worker/TransferCreatedConsumer                       [Unacked]
+ (7) Consumer: kategoryzuje ─► jedna transakcja: transfers.Status=Categorized + outbox_messages(Type=transfer.categorized)
+ (8) Consumer ── BasicAckAsync ──► RabbitMQ usuwa wiadomość z kolejki "transfers.categorizer"
+ (9) Dispatcher (tak jak w 3-4) wysyła transfer.categorized ──► exchange ──► kolejka "transfers.audit" (do podglądu)
+(10) klient ── GET /transfers/{id} ──► Api czyta z PostgreSQL ──► Categorized, Groceries
+```
+
+Zwróć uwagę: **RabbitMQ jest tylko w krokach 4-6, 8 i 9.** API (1, 2, 10) nigdy z nim nie rozmawia.
+
+Klucz do całego routingu to jeden łańcuch tekstów, który musi się zgadzać:
+
+```
+outbox_messages.Type = "transfer.created"          (zapisane w POST, stała OutboxMessageTypes.TransferCreated)
+        │  dispatcher: PublishAsync(routingKey = m.Type, ...)
+        ▼
+exchange "transfers"  ── binding "transfer.created" ──►  kolejka "transfers.categorizer"
+                                                                   │  BasicConsumeAsync("transfers.categorizer")
+                                                                   ▼
+                                                      TransferCreatedConsumer
+```
+
+Dlatego `OutboxMessageTypes` to wspólne stałe: ten sam tekst jest używany w `POST` (zapis do outboxa) i w `RabbitMqTopology` (binding). Literówka w jednym z miejsc = wiadomość trafia donikąd (broker ją cicho odrzuca, gdy żadna kolejka nie ma pasującego bindingu).
+
+#### 4.8.5. Mapa konfiguracji: co jest gdzie
+
+Masz rację, że ważny jest `Program.cs`, ale konfiguracja jest rozproszona w kilku miejscach o różnych rolach. Poniższa tabela mówi, **gdzie szukać czego**.
+
+**A. Infrastruktura (kontenery)**
+
+| Plik | Co konfiguruje |
+|---|---|
+| `docker-compose.yml` | kontenery PostgreSQL i RabbitMQ: obrazy, **mapowanie portów** (`5432`, `5672` AMQP, `15672` UI), `POSTGRES_USER/PASSWORD/DB`, domyślny `guest/guest` RabbitMQ |
+
+**B. Ustawienia aplikacji (wartości: adresy, hasła)**
+
+| Gdzie | Co | Kto to czyta |
+|---|---|---|
+| `Transfers.Api`: `appsettings*.json` lub User Secrets | `ConnectionStrings:Default` | Api |
+| `Transfers.Worker`: `appsettings*.json` lub User Secrets | `ConnectionStrings:Default` **oraz** sekcja `RabbitMq` (`Host`, `Port`, `User`, `Password`) | Worker |
+| zmienna `DOTNET_ENVIRONMENT=Development` | decyduje, czy wczytają się `appsettings.Development.json` i User Secrets | host każdej aplikacji |
+
+Api i Worker mają **osobne** ustawienia. Api nie potrzebuje sekcji `RabbitMq`, bo nie rozmawia z brokerem.
+
+**C. Składanie aplikacji (rejestracja usług): `Program.cs`**
+
+`Transfers.Api/Program.cs`:
+
+```csharp
+builder.Services.AddInfrastructure(connectionString);   // DbContext + IOutbox
+// brak AddMessaging, bo Api nie zna brokera
+// + endpointy: MapGroup("/transfers"), POST i GET
+```
+
+`Transfers.Worker/Program.cs` (docelowo, po kroku 8):
+
+```csharp
+var builder = Host.CreateApplicationBuilder(args);
+var cs = builder.Configuration.GetConnectionString("Default")!;
+
+builder.Services.AddInfrastructure(cs);                                 // DbContext + IOutbox
+builder.Services.AddMessaging(builder.Configuration);                   // połączenie RabbitMQ + publisher
+builder.Services.AddSingleton<ITransferCategorizer, RuleBasedCategorizer>();
+builder.Services.AddHostedService<OutboxDispatcher>();                  // pętla: baza → RabbitMQ (pull)
+builder.Services.AddHostedService<TransferCreatedConsumer>();           // subskrypcja: RabbitMQ → baza (push)
+
+await builder.Build().RunAsync();
+```
+
+`Program.cs` mówi tylko **"jakie klocki i z jakich implementacji"**. Szczegóły każdego klocka są dalej.
+
+**D. Szczegóły rejestracji: `Transfers.Infrastructure/DependencyInjection.cs`**
+
+| Metoda | Co robi |
+|---|---|
+| `AddInfrastructure(cs)` | `AddDbContext<TransfersDbContext>(UseNpgsql(cs))`, `IOutbox → EfOutbox` (scoped) |
+| `AddMessaging(config)` | `Configure<RabbitMqOptions>(config.GetSection("RabbitMq"))` (**tu sekcja JSON zamienia się w obiekt opcji**), `RabbitMqConnection` (singleton), `IMessagePublisher → RabbitMqPublisher` (singleton) |
+
+**E. Konfiguracja RabbitMQ w kodzie (nie w plikach JSON)**
+
+| Plik | Co ustawia |
+|---|---|
+| `Messaging/RabbitMqOptions.cs` | klasa, do której trafiają wartości z sekcji `RabbitMq` (domyślnie `localhost`, `5672`, `guest/guest`) |
+| `Messaging/RabbitMqConnection.cs` | tworzy **jedno** połączenie (`ConnectionFactory` z hostem, portem i hasłem z opcji); współdzielone przez publishera i consumera, a każdy ma własny **kanał** |
+| `Messaging/RabbitMqTopology.cs` | **topologia**: exchange `transfers` (typ `topic`, durable), kolejki `transfers.categorizer` i `transfers.audit` (durable), **bindingi** (`transfer.created` → categorizer, `transfer.categorized` → audit) |
+| `Messaging/RabbitMqPublisher.cs` | zachowanie przy wysyłce: **publisher confirms**, `Persistent = true`, `MessageId`, `ContentType` |
+| `TransferCreatedConsumer.cs` (Worker) | zachowanie przy odbiorze: nazwa kolejki, `BasicQosAsync(prefetch 10)`, `autoAck: false` (ręczny ack) |
+| `Application/OutboxMessageTypes.cs` | **routing keys** jako stałe (`transfer.created`, `transfer.categorized`) |
+
+Topologia jest deklarowana **idempotentnie, z kodu** (`DeclareAsync`), a nie ustawiana ręcznie w UI RabbitMQ. Robi to każdy, kto pierwszy się połączy: publisher przy pierwszej wysyłce i consumer przy starcie. Wielokrotne wywołanie niczego nie psuje, a obie strony mają pewność, że exchange, kolejki i bindingi istnieją. Dzięki temu wiadomość nie "spadnie w próżnię" z powodu braku kolejki.
+
+**F. Konfiguracja bazy w kodzie**
+
+| Plik | Co ustawia |
+|---|---|
+| `Persistence/TransfersDbContext.cs` | `DbSet<Transfer>`, `DbSet<OutboxMessage>`, `ApplyConfigurationsFromAssembly` |
+| `Persistence/Outbox/OutboxMessageConfiguration.cs` | tabela `outbox_messages`, `jsonb` dla `Payload`, `varchar(100)` dla `Type`, **indeks częściowy** `ix_outbox_pending` |
+| `Persistence/Outbox/EfOutbox.cs` | implementacja `IOutbox`: serializacja zdarzenia do JSON i dodanie wiersza do `DbContext` |
+| `Migrations/` | wygenerowany schemat, zastosowany przez `dotnet ef database update` |
+
+**G. Kontrakty i interfejsy (bez konfiguracji, ale wiążą całość)**
+
+| Projekt | Zawartość |
+|---|---|
+| `Transfers.Contracts` | `TransferCreated`, `TransferCategorized` (kształt wiadomości, wspólny dla nadawcy i odbiorcy) |
+| `Transfers.Application` | `IOutbox`, `IMessagePublisher`, `ITransferCategorizer`, `OutboxMessageTypes` |
+
+#### 4.8.6. Kto z kim się łączy (mapa połączeń sieciowych)
+
+```
+                       ┌──────────────────────── PostgreSQL :5432 ────────────────────────┐
+                       │                                                                    │
+   Transfers.Api ──────┤ (Npgsql, ConnectionStrings:Default w Api)                          │
+                       │                                                                    │
+   Transfers.Worker ───┤ (Npgsql, ConnectionStrings:Default w Workerze)                     │
+     ├ OutboxDispatcher ┘                                                                   │
+     └ TransferCreatedConsumer ─ zapis statusu i outboxa ──────────────────────────────────┘
+
+   Transfers.Worker ─── jedno połączenie AMQP :5672 (sekcja "RabbitMq" w Workerze) ──► RabbitMQ
+     ├ kanał 1: OutboxDispatcher/RabbitMqPublisher     → PUBLIKUJE  (kierunek: Worker → broker)
+     └ kanał 2: TransferCreatedConsumer                 ← ODBIERA    (kierunek: broker → Worker)
+
+   Transfers.Api ──✗── RabbitMQ   (brak połączenia, tak ma być)
+```
+
+Zauważ, że **Worker ma dwa kierunki rozmowy z brokerem w jednym połączeniu**: publikuje (dispatcher) i odbiera (consumer). To dwa osobne kanały w tym samym połączeniu TCP.
+
+#### 4.8.7. Szybkie pytania kontrolne
+
+| Pytanie | Odpowiedź |
+|---|---|
+| Kto czyta z kolejki `transfers.categorizer`? | `TransferCreatedConsumer` w Workerze (po zrobieniu kroku 8), nie sam RabbitMQ |
+| Czy consumer pyta brokera co sekundę? | **Nie.** Subskrybuje raz, a broker wypycha wiadomości (push) |
+| Czy dispatcher dostaje powiadomienie z bazy? | **Nie.** Sam pyta co sekundę (pull) |
+| Co się dzieje z wiadomościami, gdy nie ma consumera? | Leżą w kolejce (**Ready**) i czekają |
+| Gdzie zmienię adres/hasło RabbitMQ? | sekcja `RabbitMq` w ustawieniach **Workera**; porty/hasło kontenera w `docker-compose.yml` |
+| Gdzie zmienię nazwy kolejek i bindingi? | `RabbitMqTopology.cs` (i ewentualnie `OutboxMessageTypes`) |
+| Gdzie zdecyduję, które klasy są używane? | `Program.cs` (Api i Worker) oraz `DependencyInjection.cs` |
+| Dlaczego Api nie ma sekcji `RabbitMq`? | Bo nie woła `AddMessaging`; zapisuje tylko do bazy (outbox) |
 
 ---
 
@@ -270,27 +617,46 @@ Consumer w jednej transakcji: zmienia status przelewu **i** dodaje wiersz outbox
 
 ## 7. Stan prac i co dalej
 
-### Zrobione
+**Status: Stage 2 zakończony.** Warunek "Done when" jest spełniony: `POST` → po chwili `GET` pokazuje `Categorized` i kategorię.
+
+### Zrobione w Stage 2
 
 - [x] Kontrakty zdarzeń (`TransferCreated`, `TransferCategorized`)
 - [x] Tabela `outbox_messages` (migracja, indeks częściowy), widoczna w `psql`
 - [x] `DbContext` rozszerzony o `DbSet<OutboxMessage>`, konfiguracja encji
 - [x] Rejestracja w DI (`AddInfrastructure`, `AddMessaging`)
 - [x] Endpoint `POST /transfers` zapisuje przelew i outbox w jednej transakcji
-- [~] Adapter RabbitMQ (kod rozpisany; sprawdź, czy się kompiluje)
-- [~] Worker: `Program.cs` i konfiguracja (ostatni problem: connection string)
-
-### Do zrobienia
-
-- [x] Uruchomić Workera bez błędów, sprawdzić, że `ProcessedAt` się wypełnia, a w kolejce `transfers.categorizer` jest wiadomość
+- [x] Adapter RabbitMQ (`RabbitMqOptions`, `RabbitMqConnection`, `RabbitMqTopology`, `RabbitMqPublisher` z publisher confirms)
+- [x] Worker: `Program.cs` i konfiguracja (connection string, sekcja `RabbitMq`)
+- [x] `OutboxDispatcher`: `ProcessedAt` się wypełnia, wiadomości trafiają do RabbitMQ
 - [x] `ITransferCategorizer` + `RuleBasedCategorizer` + `Transfer.MarkCategorized`
-- [ ] `ITransferCategorizer` + `RuleBasedCategorizer` + testy jednostkowe + `Transfer.MarkCategorized`
-- [ ] `TransferCreatedConsumer`
-- [ ] Test "Done when": POST → po c hwili GET pokazuje `Categorized`
+- [x] `TransferCreatedConsumer`: kategoryzuje, zapisuje status i dodaje `TransferCategorized` do outboxa
+- [x] Test "Done when": POST → po chwili GET pokazuje `Categorized`
 
-### Czego nie robić teraz
+### Do domknięcia przed przejściem do Stage 3
 
-Retry, dead-letter queue, idempotencja i testy integracyjne to **Stage 3**. Reguła z planu: wąskie MVP najpierw.
+- [ ] Testy jednostkowe `RuleBasedCategorizer` i `Transfer.MarkCategorized` (jeśli jeszcze ich nie ma; `[Theory]` na danych z seeda)
+- [ ] Szybka kontrola końcowa: w `outbox_messages` wszystkie wiersze mają `ProcessedAt`, kolejka `transfers.categorizer` jest pusta, a `transfers.audit` ma wiadomości `TransferCategorized`
+- [ ] Odhaczyć Stage 2 w `docs/PLAN.md`, dopisać wpis do `docs/PROGRESS.md`, zrobić commit
+- [ ] Zaktualizować ten dokument (np. dopisać, co sprawiło największy problem)
+
+### Znane ograniczenia (celowo zostawione na Stage 3)
+
+- **Wiadomość z błędem przepada:** `Nack` z `requeue: false` bez dead-letter queue oznacza utratę wiadomości.
+- **Duplikaty:** outbox daje *at-least-once*, a obecnie chroni nas tylko prosty warunek `if (Status == Categorized) return;`, bez tabeli przetworzonych `MessageId`.
+- **Brak retry z backoffem:** chwilowy błąd bazy w consumerze kończy się `Nack`, a nie ponowieniem.
+- **Brak testów integracyjnych i kontraktowych:** sprawdzasz działanie ręcznie (curl, `psql`, UI RabbitMQ).
+
+### Następny krok: Stage 3 – niezawodność i testy
+
+- [ ] Retry z backoffem, dead-letter queue
+- [ ] Idempotencja: tabela przetworzonych `MessageId`
+- [ ] Testy integracyjne z Testcontainers (prawdziwy PostgreSQL i RabbitMQ)
+- [ ] Testy kontraktowe kształtu zdarzeń
+- [ ] CI: build, testy, obraz Dockera
+- [ ] SQL: zapytanie z `EXPLAIN` przed i po dodaniu indeksu
+
+Reguła z planu nadal obowiązuje: wąskie MVP (etapy 0-3), a rozszerzenia dopiero potem.
 
 ---
 
