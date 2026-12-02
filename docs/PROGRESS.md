@@ -14,11 +14,22 @@ Update after every work session. Task details: `PLAN.md`.
 | 5 | SQL reports | ⬜ not started | | |
 | 6 | Databricks (Bronze/Silver/Gold, Unity Catalog) | ⬜ not started | | |
 | 7 | ML model + .NET integration | ⬜ not started | | |
-| 8 | README, CV, polishing | ⬜ not started | | |
+| 8 | LLM categorizer, eval harness, MCP, analyst agent, batching, Claude Code (8a-8e) | ⬜ not started | | |
+| 9 | README, CV, polishing | ⬜ not started | | |
 
 Legend: ⬜ not started · 🟨 in progress · ✅ done
 
 **MVP milestone:** stages 0-3 ✅ → ____ (date)
+
+**Stage 8 sub-stages** (update when started; 8a-8b only need Stage 3, 8c-8e need Stage 5 and the Gold set):
+
+| Sub-stage | Topic | Status |
+|---|---|---|
+| 8a | LLM categorizer (structured output, caching, error handling) | ⬜ |
+| 8b | Eval harness (rules vs LLM vs ML) | ⬜ |
+| 8c | MCP server + guardrails (injection, PII, read-only role) | ⬜ |
+| 8d | Analyst agent (bounded loop, state, hooks) | ⬜ |
+| 8e | Batch API, cost write-up, `CLAUDE.md`, headless CI | ⬜ |
 
 ## Open items
 
@@ -46,6 +57,7 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 | 2026-11-17 | 1 | `Transfer` entity, EF Core + Npgsql setup in `Transfers.Infrastructure`, first migration attempted (not yet verified in the database) | | Verify the migration and table in `psql`, then endpoints, validation + ProblemDetails, mock data |
 | 2026-11-24 | 1 | Finished Stage 1: `POST /transfers` and `GET /transfers/{id}`, validation + ProblemDetails, mock data seeded with a console C# app (`TransfersSeed`, 20 Polish transfer descriptions, `foreach` + `PostAsJsonAsync`), domain unit tests (15 tests, all green). Tests found two real bugs in `Transfer.Create` (missing max-length check, `NullReferenceException` for a `null` description) – both fixed | | Stage 2: Outbox table + messaging |
 | 2026-11-24 – 2026-11-27 | 2 | `outbox_messages` table (`jsonb` payload, partial index `ix_outbox_pending`) + migration; `POST /transfers` saves the transfer and the outbox row in one `SaveChangesAsync`; `IOutbox` (Application) / `EfOutbox` (Infrastructure); `IMessagePublisher` + RabbitMQ adapter (`RabbitMQ.Client` 7.x, publisher confirms, topology declared from code); `OutboxDispatcher` in `Transfers.Worker` (`PeriodicTimer`, `FOR UPDATE SKIP LOCKED`); `RuleBasedCategorizer` + `Transfer.MarkCategorized`; `TransferCreatedConsumer` (manual ack); `TransferCategorized` goes back through the outbox. End-to-end: POST → GET shows `Categorized` | | Stage 3: retry + DLQ, idempotency, Testcontainers tests |
+| 2026-12-01 | planning | Added Stage 8 (LLM / Claude Developer Foundations topics) to `PLAN.md`; renumbered README/CV polishing to Stage 9; updated `PROGRESS.md` (stage table, sub-stages, interview questions, design decisions) | | Stage 3: finish open items first (MSB3277, categorizer tests, CI check) |
 
 ## What I learned / refreshed
 
@@ -147,6 +159,9 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 ### Databricks / data
 -
 
+### Claude API / LLM (Stage 8)
+-
+
 ## Problems and solutions
 
 | Problem | Solution | Date |
@@ -183,6 +198,13 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 - [ ] Why is `ExecuteAsync` called once, and what repeats every second?
 - [ ] Why does the Api not know the broker, and what do I gain from it?
 - [ ] Why a partial index on pending outbox rows?
+- [ ] (Stage 8) Why force a tool call / JSON schema instead of asking for JSON in prose? What do I do when the output is still invalid?
+- [ ] (Stage 8) Which LLM errors are transient and which permanent, and how does that map to retry queue vs DLQ?
+- [ ] (Stage 8) How does prompt caching work, why must the static part come first, and how did I verify hits?
+- [ ] (Stage 8) How do I protect against prompt injection in transfer descriptions, and what is the blast radius if it succeeds?
+- [ ] (Stage 8) Why a bounded agent loop, and which decisions stay deterministic?
+- [ ] (Stage 8) How did I measure rules vs LLM vs ML, and what did a prompt change do to the score?
+- [ ] (Stage 8) When is the Batch API the right choice, and when is it not?
 
 ## Design decisions
 | Date | Decision | Reason |
@@ -204,3 +226,7 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 | 2026-11 (Stage 2) | Publisher confirms, persistent messages, durable queues, manual ack after commit | no message is lost silently |
 | 2026-11 (Stage 2) | Topology declared from code, idempotently (publisher and consumer) | no manual setup in the RabbitMQ UI; both sides can start in any order |
 | 2026-11 (Stage 2) | `Nack` with `requeue: false`, no retry/DLQ/idempotency table yet | deliberately left for Stage 3 (narrow MVP rule) |
+| 2026-12-01 | New Stage 8 (LLM categorizer, evals, MCP, agent, batching, Claude Code); README/CV polishing moves to Stage 9 | practice the Claude Certified Developer – Foundations topics on this project instead of a separate toy project |
+| 2026-12-01 | LLM is another `ITransferCategorizer` implementation, behind rules and with a fallback | reuses the existing seam; deterministic code decides, the model only suggests |
+| 2026-12-01 | Stage 8 starts only after Stage 3 is green; 8a-8b may come before Stage 6, 8c-8e after Stage 5 | narrow MVP rule; the agent needs real reports to call |
+| 2026-12-01 | Unit tests never call the real API; key only in User Secrets / env | CI stays free, fast and deterministic; no leaked secrets |
