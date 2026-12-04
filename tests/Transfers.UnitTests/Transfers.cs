@@ -104,4 +104,25 @@ public class TransferTests
         transfer.MarkCategorized(expectedCategory);
         Assert.Equal(expectedCategory, transfer.Category);
     }
+
+    [Fact]
+    public void MarkCategorized_FirstCall_SetsCategoryAndStatus()
+    {
+        var transfer = Transfer.Create(10m, "PLN", "Netflix", Now);
+
+        transfer.MarkCategorized("Subscriptions");
+
+        Assert.Equal(TransferStatus.Categorized, transfer.Status);
+        Assert.Equal("Subscriptions", transfer.Category);
+    }
+
+    [Fact]
+    public void MarkCategorized_CalledTwice_ThrowsInvalidOperationException()
+    {
+        var transfer = Transfer.Create(10m, "PLN", "Netflix", Now);
+        transfer.MarkCategorized("Subscriptions");
+
+        Assert.Throws<InvalidOperationException>(() =>
+            transfer.MarkCategorized("Other"));
+    }
 }

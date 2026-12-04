@@ -9,7 +9,7 @@ Update after every work session. Task details: `PLAN.md`.
 | 0 | Setup (repo, solution, docker-compose, CI) | ✅ done | | 2026-11-16 |
 | 1 | API + database (EF Core, PostgreSQL) | ✅ done | 2026-11-17 | 2026-11-24 |
 | 2 | Outbox + RabbitMQ + worker + rules | ✅ done  | 2026-11-24 | 2026-11-27 |
-| 3 | Retry, DLQ, idempotency, tests, CI | ⬜ not started | | |
+| 3 | Retry, DLQ, idempotency, tests, CI | 🟨 in progress | 2026-12-04 | |
 | 4 | Service Bus, Serilog, health checks | ⬜ not started | | |
 | 5 | SQL reports | ⬜ not started | | |
 | 6 | Databricks (Bronze/Silver/Gold, Unity Catalog) | ⬜ not started | | |
@@ -33,21 +33,23 @@ Legend: ⬜ not started · 🟨 in progress · ✅ done
 
 ## Open items
 
-Stage 2 is complete (POST → after a moment GET shows `Categorized`). Leftovers to close before or during Stage 3:
+**Stage 2 is closed (2026-12-04).** All closing items verified:
 
-- [ ] Unit tests for `RuleBasedCategorizer` (`[Theory]` on the seed descriptions, incl. Polish diacritics like "Żabka") and `Transfer.MarkCategorized` (status change + exception on a second call) – confirm they exist
-- [ ] Fix the MSB3277 warning: `Microsoft.EntityFrameworkCore` 10.0.4 vs 10.0.11 – align all `Microsoft.EntityFrameworkCore.*` packages to one version (optionally centralize with `Directory.Packages.props`), then `dotnet clean` + `dotnet build`
-- [ ] Final check: every row in `outbox_messages` has `ProcessedAt`, queue `transfers.categorizer` is empty, `transfers.audit` holds `TransferCategorized` messages
-- [ ] Confirm the CI workflow runs `dotnet test` and is green after the Stage 2 changes
-- [ ] (optional, from Stage 1) 2-3 `WebApplicationFactory` tests: `POST /transfers` with an invalid body → 400 `application/problem+json`, `GET /transfers/{id}` with an unknown id → 404
+- [x] Unit tests for `RuleBasedCategorizer` (`[Theory]` on keywords incl. Polish diacritics "Żabka"/"Zabka", case-insensitivity) – added `RuleBasedCategorizerTests.cs` (10 tests), testing the actual Infrastructure class instead of bypassing it through `MarkCategorized`
+- [x] Unit tests for `Transfer.MarkCategorized` (status → `Categorized` on first call, `InvalidOperationException` on a second call) – added to `Transfers.cs`
+- [x] MSB3277 warning – no longer reproducible: `dotnet clean` + `dotnet build -c Release` is 0 warnings / 0 errors (all `Microsoft.EntityFrameworkCore.*` already pinned to 10.0.11 across `Transfers.Infrastructure`/`Transfers.Api`); `Directory.Packages.props` still not introduced, left as a nice-to-have, not a blocker
+- [x] Final check (manual, with containers running): `outbox_messages` has 0 unprocessed rows (`ProcessedAt` set on all), `transfers.categorizer` queue has 0 ready messages with 1 active consumer, `transfers.audit` holds `TransferCategorized` messages (no consumer, by design) – verified via `psql` and the RabbitMQ management API
+- [x] End-to-end smoke test: `POST /transfers` → after ~1s `GET /transfers/{id}` returns `Categorized` / correct category
+- [x] CI workflow (`.github/workflows/ci.yml`) runs `dotnet restore/build/test`; local `dotnet test -c Release` is green: 34/34 tests (ContractTests 1, IntegrationTests 1 stub, UnitTests 32)
+- [ ] (optional, carried over, not blocking) `WebApplicationFactory` tests: `POST /transfers` invalid body → 400 `application/problem+json`, `GET /transfers/{id}` unknown id → 404 – nice to have, can be folded into Stage 3's integration test work instead of a separate task
 
-Known limitations left on purpose for Stage 3:
+Known limitations, now being addressed in Stage 3:
 
 - A message that throws in the consumer is `Nack`-ed with `requeue: false` and is lost (no DLQ yet)
 - Outbox gives at-least-once delivery; duplicates are guarded only by `if (Status == Categorized) return;` (no processed-`MessageId` table yet)
-- No retry with backoff, no integration or contract tests (checked manually with curl, `psql` and the RabbitMQ UI)
+- No retry with backoff, no integration or contract tests beyond the current stub classes
 
-Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed `MessageId`s), Testcontainers integration tests, contract tests, CI with Docker image.
+**Stage 3 started (2026-12-04)** – next up: retry with backoff + dead-letter queue (`RabbitMqTopology` dead-letter exchange/queue), idempotency via a `processed_messages` table, Testcontainers integration tests (replace the stub in `Transfers.IntegrationTests`), contract tests for `TransferCreated`/`TransferCategorized` shapes (replace the stub in `Transfers.ContractTests`), CI producing a Docker image.
 
 ## Work log
 
@@ -58,6 +60,7 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 | 2026-11-24 | 1 | Finished Stage 1: `POST /transfers` and `GET /transfers/{id}`, validation + ProblemDetails, mock data seeded with a console C# app (`TransfersSeed`, 20 Polish transfer descriptions, `foreach` + `PostAsJsonAsync`), domain unit tests (15 tests, all green). Tests found two real bugs in `Transfer.Create` (missing max-length check, `NullReferenceException` for a `null` description) – both fixed | | Stage 2: Outbox table + messaging |
 | 2026-11-24 – 2026-11-27 | 2 | `outbox_messages` table (`jsonb` payload, partial index `ix_outbox_pending`) + migration; `POST /transfers` saves the transfer and the outbox row in one `SaveChangesAsync`; `IOutbox` (Application) / `EfOutbox` (Infrastructure); `IMessagePublisher` + RabbitMQ adapter (`RabbitMQ.Client` 7.x, publisher confirms, topology declared from code); `OutboxDispatcher` in `Transfers.Worker` (`PeriodicTimer`, `FOR UPDATE SKIP LOCKED`); `RuleBasedCategorizer` + `Transfer.MarkCategorized`; `TransferCreatedConsumer` (manual ack); `TransferCategorized` goes back through the outbox. End-to-end: POST → GET shows `Categorized` | | Stage 3: retry + DLQ, idempotency, Testcontainers tests |
 | 2026-12-01 | planning | Added Stage 8 (LLM / Claude Developer Foundations topics) to `PLAN.md`; renumbered README/CV polishing to Stage 9; updated `PROGRESS.md` (stage table, sub-stages, interview questions, design decisions) | | Stage 3: finish open items first (MSB3277, categorizer tests, CI check) |
+| 2026-12-04 | 2 (closing) | Closed remaining Stage 2 items: added `RuleBasedCategorizerTests` (tests the categorizer directly instead of through `MarkCategorized`), added `MarkCategorized` first-call/second-call tests; confirmed MSB3277 is gone (`dotnet clean` + `build -c Release` → 0 warnings); started Postgres/RabbitMQ containers, ran Api + Worker, posted a real transfer, confirmed via `psql` (`outbox_messages`: 0 unprocessed) and the RabbitMQ management API (`transfers.categorizer`: 0 ready / 1 consumer, `transfers.audit`: holds categorized messages) | | Stage 3: retry/backoff + DLQ, idempotency table, Testcontainers, contract tests, CI Docker image |
 
 ## What I learned / refreshed
 
@@ -230,3 +233,4 @@ Next: Stage 3 – retry with backoff + dead-letter queue, idempotency (processed
 | 2026-12-01 | LLM is another `ITransferCategorizer` implementation, behind rules and with a fallback | reuses the existing seam; deterministic code decides, the model only suggests |
 | 2026-12-01 | Stage 8 starts only after Stage 3 is green; 8a-8b may come before Stage 6, 8c-8e after Stage 5 | narrow MVP rule; the agent needs real reports to call |
 | 2026-12-01 | Unit tests never call the real API; key only in User Secrets / env | CI stays free, fast and deterministic; no leaked secrets |
+| 2026-12-04 | `RuleBasedCategorizerTests` added as a separate test class calling `Categorize(...)` directly | the existing `Categorize_WithKnownDescriptions_ReturnsCorrectCategory` test only called `MarkCategorized(expectedCategory)` with the expected value, so it never actually exercised the keyword-matching rules; `Transfers.UnitTests` now references `Transfers.Infrastructure` to reach the class |

@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Transfers.Domain\Transfers.Domain.csproj" />
     <ProjectReference Include="..\..\src\Transfers.Application\Transfers.Application.csproj" />
+    <ProjectReference Include="..\..\src\Transfers.Infrastructure\Transfers.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>
