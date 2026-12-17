@@ -1,10 +1,13 @@
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Serilog;
 using Serilog.Formatting.Compact;
 
 using Transfers.Application;
 using Transfers.Infrastructure;
+using Transfers.Infrastructure.Persistence;
 
-var builder = Host.CreateApplicationBuilder(args);
+var builder = WebApplication.CreateBuilder(args);          // było: Host.CreateApplicationBuilder
 var cs = builder.Configuration.GetConnectionString("Default")!;
 
 builder.Services.AddInfrastructure(cs);
@@ -12,6 +15,7 @@ builder.Services.AddMessaging(builder.Configuration);
 builder.Services.AddSingleton<ITransferCategorizer, RuleBasedCategorizer>();
 builder.Services.AddHostedService<OutboxDispatcher>();
 builder.Services.AddHostedService<TransferCreatedConsumer>();
+
 builder.Services.AddSerilog((services, lc) =>
 {
     lc.MinimumLevel.Information()
@@ -25,4 +29,15 @@ builder.Services.AddSerilog((services, lc) =>
     else
         lc.WriteTo.Console(new RenderedCompactJsonFormatter());
 });
-await builder.Build().RunAsync();
+
+builder.Services.AddHealthChecks()
+    .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"])
+    .AddDbContextCheck<TransfersDbContext>("postgres", tags: ["ready"])
+    .AddCheck<RabbitMqHealthCheck>("rabbitmq", tags: ["ready"]);
+
+var app = builder.Build();                                  // było: builder.Build().RunAsync()
+
+app.MapHealthChecks("/health/live",  new HealthCheckOptions { Predicate = r => r.Tags.Contains("live") });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = r => r.Tags.Contains("ready") });
+
+await app.RunAsync();
