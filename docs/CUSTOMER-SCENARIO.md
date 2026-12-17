@@ -1,0 +1,1 @@
+Bank wdraża kategoryzację przelewów, wymagania to „żaden przelew nie może zniknąć”, „duplikat nie może dwa razy zmienić stanu”, „awaria brokera nie może zatrzymać przyjmowania przelewów”, „operator musi móc zdiagnozować problem bez programisty

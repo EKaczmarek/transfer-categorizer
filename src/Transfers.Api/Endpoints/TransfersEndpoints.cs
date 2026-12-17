@@ -7,6 +7,8 @@ using Transfers.Infrastructure.Persistence;
 
 public static class TransfersEndpoints
 {
+    public sealed class TransfersEndpointsLog;   // pusta klasa, tylko do nazwy kategorii
+
     public static IEndpointRouteBuilder MapTransfers(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/transfers");
@@ -16,6 +18,7 @@ public static class TransfersEndpoints
             TransfersDbContext db,
             TimeProvider clock,
             IOutbox outbox,
+            ILogger<TransfersEndpointsLog> logger,
             CancellationToken ct) =>
         {
             Transfer transfer;
@@ -33,7 +36,13 @@ public static class TransfersEndpoints
                     statusCode: StatusCodes.Status400BadRequest);
             }
 
-                var messageId = Guid.NewGuid();
+            var messageId = Guid.NewGuid();
+
+            using var scope = logger.BeginScope(new Dictionary<string, object>
+            {
+                ["TransferId"] = transfer.Id,
+                ["MessageId"] = messageId
+            });
 
             db.Transfers.Add(transfer);
             outbox.Add(
@@ -48,7 +57,7 @@ public static class TransfersEndpoints
                 messageId);
 
             await db.SaveChangesAsync(ct);   // JEDEN zapis: transfer + outbox w jednej transakcji
-
+            logger.LogInformation("Transfer created and outbox message queued");
             return Results.Created($"/transfers/{transfer.Id}", TransferResponse.From(transfer));
 
         });

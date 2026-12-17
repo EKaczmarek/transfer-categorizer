@@ -42,8 +42,13 @@ public sealed class OutboxDispatcher(
 
         foreach (var m in batch)
         {
+            using var msgScope = logger.BeginScope(new Dictionary<string, object> { ["MessageId"] = m.Id });
+
             await publisher.PublishAsync(m.Type, m.Id, m.Payload, ct);
             m.ProcessedAt = DateTimeOffset.UtcNow;
+            
+            logger.LogInformation("Outbox message published ({Type})", m.Type);
+
         }
 
         await db.SaveChangesAsync(ct);
