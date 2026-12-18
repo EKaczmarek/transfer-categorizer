@@ -6,13 +6,15 @@ A portfolio project that at the same time:
 - strengthens **SQL** (PostgreSQL: indexes, CTEs, window functions, EXPLAIN),
 - uses my **Databricks** knowledge (medallion, Auto Loader, Delta, Unity Catalog),
 - shows the requirements from job postings: messaging, event-driven design, unit/integration/contract tests, CI/CD, logging,
-- practices the **Claude Certified Developer – Foundations** topics (Messages API, structured output, prompt caching, tools/MCP, bounded agents, evals, Claude Code) on a real codebase (Stage 8).
+- practices the **Claude Certified Developer – Foundations** topics (Messages API, structured output, prompt caching, tools/MCP, bounded agents, evals, Claude Code) on a real codebase (Stage 8),
+- builds **Forward Deployed Engineer** skills: operating a system at a customer's site (observability, runbooks, deployment by configuration, failure drills, postmortems) and explaining technical decisions in business terms (`docs/CUSTOMER-SCENARIO.md`).
 
 ## Assumptions
 - Database: **PostgreSQL 16**. Initial broker: **RabbitMQ**, then Azure Service Bus as a second implementation behind the same interface.
 - Categorizer behind the `ITransferCategorizer` interface: rules first, ML model later.
 - Rule: **a narrow MVP first (stages 0-3)**, the rest only once the core works and is tested.
 - LLM work (Stage 8) is another `ITransferCategorizer` implementation plus tooling around the existing reports; nothing in it may be started before Stage 3 is green.
+- Stage 3 is shaped by `docs/CUSTOMER-SCENARIO.md`: every reliability step answers one customer requirement and ends with an artifact (a test, a runbook section, a postmortem), not only with code.
 
 ## Flow
 1. `POST /transfers` saves the transfer and a row in the Outbox table in a single transaction.
@@ -39,10 +41,17 @@ transfer-categorizer/
 ├─ docs/
 │  ├─ PLAN.md
 │  ├─ PROGRESS.md
+│  ├─ CUSTOMER-SCENARIO.md        # Stage 3: customer requirements -> decision -> proof
+│  ├─ RUNBOOK.md                  # Stage 3: operator guide (DLQ, outbox backlog, broker down)
+│  ├─ DEPLOYMENT.md               # Stage 3: configuration table, start order, post-deploy checks
+│  ├─ postmortems/                # Stage 3: 001-broker-outage.md, ...
 │  └─ sql/ , databricks/ , evals/
 ├─ evals/                         # Stage 8: labeled dataset, eval harness, results
 ├─ CLAUDE.md                      # Stage 8: context for Claude Code
-├─ docker-compose.yml
+├─ docker-compose.yml             # postgres, rabbitmq, api, worker
+├─ Dockerfile.api
+├─ Dockerfile.worker
+├─ .dockerignore
 ├─ .github/workflows/ci.yml
 └─ README.md
 ```
@@ -87,22 +96,76 @@ transfer-categorizer/
 - Worker runs `OutboxDispatcher` (polling every 1 s, `FOR UPDATE SKIP LOCKED`) and `TransferCreatedConsumer`; `TransferCategorized` is published through the same outbox
 - Known limitations (Stage 3): failed messages are dropped (`Nack`, `requeue: false`), duplicates guarded only by a status check
 
-## Stage 3 – Reliability and tests (week 2)
-- [ ] Unit tests for `RuleBasedCategorizer` and `Transfer.MarkCategorized` (if not finished in Stage 2)
-- [ ] Retry with backoff, dead-letter queue
-  - dead-letter exchange + queue declared in `RabbitMqTopology` (queue arguments `x-dead-letter-exchange`, `x-dead-letter-routing-key`)
-  - changing the arguments of an existing queue fails with `PRECONDITION_FAILED`: delete `transfers.categorizer` in the management UI first (or use a new queue name)
-  - after the last attempt `Nack` with `requeue: false` sends the message to the DLQ; delayed retries (e.g. a retry queue with TTL) instead of an immediate requeue loop
-- [ ] Idempotency: table of processed `MessageId`s
-  - e.g. `processed_messages` with a unique key on `MessageId`; the insert and the category update in one transaction
-  - replaces the simple `if (Status == Categorized) return;` guard from Stage 2
-- [ ] Integration tests with Testcontainers (real PostgreSQL and RabbitMQ)
-- [ ] Contract tests for event shapes
-- [ ] CI: build, tests, Docker image
+## Stage 3 – Reliability, operability and tests (week 2)
+Shaped for a Forward Deployed Engineer: every step answers a requirement from `docs/CUSTOMER-SCENARIO.md` and ends with an artifact. Order matters: see the system first (3.1), make it reliable (3.2-3.3), prove it (3.4-3.7), package the story (3.8).
 
-**SQL:** a query with `EXPLAIN` before and after adding an index.
+### 3.0 Customer scenario
+- [ ] `docs/CUSTOMER-SCENARIO.md` as a table: requirement -> technical decision -> proof -> artifact -> status (first one-paragraph draft exists); update the status column after every step below
 
-**Done when:** a message that always fails lands in the DLQ after N attempts; a duplicate `MessageId` does not change the result; integration tests are green locally and in CI.
+### 3.1 Observability and deployability
+- [x] Serilog in Api and Worker: readable console output in Development, compact JSON otherwise; `Service` property on every event
+- [x] Correlation: `TransferId` and `MessageId` in logger scopes (`ILogger.BeginScope`) in the `POST /transfers` endpoint, `OutboxDispatcher` (`MessageId`) and `TransferCreatedConsumer`; no transfer descriptions or amounts in logs
+- [x] Health checks in Api: `/health/live` (process only) and `/health/ready` (database); the broker is deliberately NOT part of Api readiness
+- [x] Worker switched to `Microsoft.NET.Sdk.Web` + `WebApplication.CreateBuilder` so it can serve `/health/live` and `/health/ready` (database + RabbitMQ via `RabbitMqHealthCheck`); hosted services unchanged
+- [x] `Dockerfile.api`, `Dockerfile.worker` (multi-stage), `.dockerignore`
+- [x] `docker-compose.yml` extended with `api` (8081) and `worker` (8082): configuration through environment variables, `depends_on: condition: service_healthy`, container healthchecks on `/health/ready`
+- [ ] Failure drill 1: stop RabbitMQ -> Api still accepts `POST /transfers` (status `Pending`, outbox row with `ProcessedAt IS NULL`) -> start RabbitMQ -> `Categorized`; write the observed result down (first draft of postmortem 001)
+- [ ] README section "How to find out what happened to a transfer" (state query + outbox query + log filter by `MessageId`)
+- [ ] `docs/DEPLOYMENT.md`: environment variable table, start order, how to check that it works (health + one test POST)
+- [ ] Decide how migrations are applied in a deployment (separate one-off `migrate` step, not on Api start) and unify the connection string name (Api reads `Postgres`, Worker reads `Default`)
+
+**As built (notes, 3.1):**
+- Ports on the host: Api 8081, Worker 8082; inside the containers both listen on 8080 (`ASPNETCORE_URLS`), healthchecks call `http://localhost:8080/health/ready` inside the container
+- Inside the compose network the host name is the service name (`postgres`, `rabbitmq`), never `localhost`
+- Environment variables use `__` for `:` (`ConnectionStrings__Postgres` for the Api, `ConnectionStrings__Default` and `RabbitMq__Host` for the Worker)
+- `RabbitMqHealthCheck` opens a short-lived connection (3 s limit) on every probe: it tests that the broker is reachable, not that the consumer's own connection is alive
+
+### 3.2 Retry with backoff, dead-letter queue
+- [ ] Topology in `RabbitMqTopology`: `transfers.dlx` (direct) -> `transfers.categorizer.dlq`; `transfers.categorizer` gets `x-dead-letter-exchange` / `x-dead-letter-routing-key`; `transfers.categorizer.retry` (no consumer, `x-message-ttl`, dead-letters back to the `transfers` exchange)
+  - changing the arguments of an existing queue fails with `PRECONDITION_FAILED`: delete the queue first (`podman exec transfers-rabbitmq rabbitmqctl delete_queue transfers.categorizer`, or the management UI)
+- [ ] Consumer: read the `x-attempt` header (missing = 0); success -> commit -> `Ack`; transient error and attempt < N -> publish a copy to the retry queue with `x-attempt + 1` (persistent) -> `Ack` the original; attempt >= N -> `Nack(requeue: false)` -> DLQ
+- [ ] Classify errors: permanent (invalid JSON, unknown transfer) go straight to the DLQ; transient (database, network) are retried. Table of the classification goes into `docs/RUNBOOK.md`
+- [ ] Log every attempt: attempt number, exception type, `MessageId`, decision (retry / DLQ)
+- [ ] Failure drill 2: temporarily make the categorizer throw for descriptions containing "FAIL" -> the message lands in the DLQ after N attempts; stop PostgreSQL during processing -> messages are retried and succeed after it returns
+- [ ] `docs/RUNBOOK.md`, section "Messages in the DLQ": how to find them, how to judge the cause, how to replay, when not to replay
+
+### 3.3 Idempotency
+- [ ] `processed_messages` (`MessageId` uuid primary key, `ProcessedAt`) + migration; check with `\d processed_messages`
+- [ ] `MessageId` set in `BasicProperties.MessageId` by the publisher (and still available as `TransferCreated.MessageId` in the payload)
+- [ ] One transaction in the consumer: insert `ProcessedMessage`, `MarkCategorized`, outbox row for `TransferCategorized`, one `SaveChangesAsync`
+- [ ] Duplicate = unique violation (`23505` inside `DbUpdateException`): log "duplicate skipped" and `Ack`, not an error
+- [ ] Replaces the `if (Status == Categorized) return;` guard from Stage 2 (or keeps it as a second line of defence; record the decision in PROGRESS.md)
+- [ ] Proof: the same `MessageId` delivered 5 times in parallel -> one `processed_messages` row and one `TransferCategorized` outbox row
+
+### 3.4 Contract tests (`Transfers.ContractTests`, replaces the stub)
+- [ ] Shape of `TransferCreated` and `TransferCategorized` (field names and types or a JSON snapshot)
+- [ ] Backward compatibility: a stored sample JSON still deserializes into the current types
+- [ ] Tolerance for unknown fields (an event with an extra field still deserializes); write the contract evolution rule down: adding fields is fine, removing or renaming is not
+- [ ] Routing keys in `OutboxMessageTypes` match the bindings in the topology
+
+### 3.5 Integration tests (`Transfers.IntegrationTests`, replaces the stub)
+- [ ] Packages: `Testcontainers.PostgreSql`, `Testcontainers.RabbitMq`, `Microsoft.AspNetCore.Mvc.Testing`; fixture started once per collection, migrations applied
+- [ ] Podman locally: `DOCKER_HOST` pointing at the Podman socket and often `TESTCONTAINERS_RYUK_DISABLED=true`; GitHub Actions has Docker natively
+- [ ] `public partial class Program { }` in `Transfers.Api` for `WebApplicationFactory<Program>`
+- [ ] Tests: POST -> poll GET (with a timeout, no fixed `Task.Delay`) -> `Categorized`; always-failing message -> DLQ after N attempts; duplicate `MessageId` -> unchanged result; invalid body -> 400 `application/problem+json`; unknown id -> 404
+- [ ] Resilience scenarios as automated tests (broker or database unavailable mid-flow), not only manual drills
+
+### 3.6 SQL: EXPLAIN and operator queries
+- [ ] Before/after `EXPLAIN (ANALYZE, BUFFERS)` on ~200k generated rows for `WHERE "Status" = 'Pending' ORDER BY "CreatedAt" DESC LIMIT 50`, then a composite index `("Status", "CreatedAt" DESC)`; both plans and conclusions in `docs/sql/`
+- [ ] `docs/sql/operations.sql`: transfers `Pending` for more than 5 minutes; pending outbox rows and their age (is the dispatcher alive?); processed messages per hour; transfers without a `processed_messages` row
+
+### 3.7 CI
+- [ ] `ci.yml`: restore, build, test; unit + contract tests and integration tests as separate jobs (fast feedback first)
+- [ ] Build the Api and Worker images (`docker/build-push-action`, `push: false`, or push to GHCR on `main` only)
+- [ ] Optional: image vulnerability scan (Trivy)
+
+### 3.8 Closing artifacts
+- [ ] `docs/postmortems/001-broker-outage.md` from failure drill 1 (timeline, cause, impact, corrective actions)
+- [ ] One page for a non-technical reader: "Why a transfer can neither disappear nor be processed twice"
+- [ ] 5-minute demo script (POST, broker outage, recovery, result in GET, one message in the DLQ and how it is diagnosed) and a GIF for the README
+- [ ] Update PROGRESS.md (stage table, MVP milestone date, work log, learned, problems, decisions) and the status column in `docs/CUSTOMER-SCENARIO.md`
+
+**Done when:** a message that always fails lands in the DLQ after N attempts; a duplicate `MessageId` does not change the result; the Api accepts transfers while the broker is down and everything is categorized after it returns; an operator can find out what happened to a transfer with the README/RUNBOOK queries only; `podman compose up --build` brings up the whole system from scratch; integration tests are green locally and in CI.
 
 > After stage 3 you have a complete MVP. Later stages are extensions.
 > Recommended order of extensions: 4 → 5 → **8a-8b** (needs only Stage 3) → 6 → 7 → **8c-8e** (need Stage 5 reports and the Stage 6/7 Gold set) → 9.
@@ -110,7 +173,7 @@ transfer-categorizer/
 ## Stage 4 – Second broker implementation and observability (week 3)
 - [ ] Azure Service Bus adapter (per the official emulator instructions: aka.ms/servicebusemulator)
 - [ ] Broker selection from configuration (DI)
-- [ ] Serilog (structured logs), health checks
+- [x] Serilog (structured logs), health checks: done early, in Stage 3 (3.1)
 - [ ] Optional: OpenTelemetry, Kafka as a third adapter
 
 ## Stage 5 – SQL reports (week 3-4)
